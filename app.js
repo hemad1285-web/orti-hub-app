@@ -626,7 +626,16 @@ window.addEventListener('hashchange', render);
 
   if ('serviceWorker' in navigator) {
     try {
-      await navigator.serviceWorker.register('sw.js', { scope: './' });
+      const reg = await navigator.serviceWorker.register('sw.js', { scope: './' });
+      // Ask the worker to top up any missing offline files while we are online.
+      const warm = () => {
+        try {
+          const sw = navigator.serviceWorker.controller || reg.active || reg.waiting || reg.installing;
+          if (sw && sw.postMessage) sw.postMessage({ type: 'ORTI_HUB_WARM' });
+        } catch (_) {}
+      };
+      warm();
+      navigator.serviceWorker.addEventListener('controllerchange', warm);
     } catch (_) { /* offline caching unavailable; app still works online */ }
   }
 })();
