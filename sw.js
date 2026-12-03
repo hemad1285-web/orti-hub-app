@@ -1,5 +1,5 @@
 /* ORTI HUB service worker
-   Version: v2 - offline hardening (2026-12-03)
+   Version: v3 - offline hardening (2026-12-03)
 
    Rules this file must always keep:
    1) Cache names carry the "orti-hub-" prefix. This worker only reads, writes or deletes
@@ -12,7 +12,7 @@
    Bump VERSION on every deploy so devices pick up the new files.
 */
 const PREFIX = 'orti-hub-';
-const VERSION = 'orti-hub-static-v2';
+const VERSION = 'orti-hub-static-v3';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
@@ -75,9 +75,19 @@ function fetchWithTimeout(input, ms) {
   });
 }
 
+// Bypass the browser's HTTP cache: GitHub Pages caches for 10 minutes, and a stale
+// copy here would freeze old app files into the offline cache.
+function freshInput(href) {
+  try { return new Request(href, { cache: 'reload' }); } catch (_) { return href; }
+}
+
 // One file at a time: a single failed request must never leave the shell empty.
 async function fetchAndStore(cache, href) {
   if (!cache) return false;
+  try {
+    const res = await fetch(freshInput(href));
+    if (res && res.ok) { await putSafe(cache, href, res); return true; }
+  } catch (_) {}
   try {
     const res = await fetch(href);
     if (res && res.ok) { await putSafe(cache, href, res); return true; }
@@ -218,14 +228,14 @@ async function handleDocument(req) {
     const hit = await matchShell(cache, req);
     if (hit) {
       try {
-        fetchWithTimeout(ROOT_HREF, 8000)
+        fetchWithTimeout(freshInput(ROOT_HREF), 8000)
           .then((res) => { if (res && res.ok) putSafe(cache, ROOT_HREF, res); })
           .catch(() => {});
       } catch (_) {}
       return hit;
     }
 
-    const res = await fetchWithTimeout(req, 8000);
+    const res = await fetchWithTimeout(freshInput(req.url), 8000);
     if (res && res.ok) {
       await putSafe(cache, ROOT_HREF, res.clone());
       return res;
