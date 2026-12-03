@@ -4,7 +4,7 @@
    Data layer (IndexedDB), crypto (WebCrypto), activity log, storage.
    No external libraries. No secrets stored anywhere. */
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 const SCHEMA_VERSION = 1;
 const DB_NAME = 'orti-hub-db';
 const DB_VERSION = 1;
