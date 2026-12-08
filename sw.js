@@ -19,7 +19,7 @@
    Bump VERSION on every deploy so devices pick up the new files.
 */
 const PREFIX = 'orti-hub-';
-const VERSION = 'orti-hub-static-v4';
+const VERSION = 'orti-hub-static-v5';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
