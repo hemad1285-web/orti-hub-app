@@ -379,6 +379,13 @@ function pickFile() {
   input.click();
 }
 
+function previewRowsHtml(current, counts) {
+  const has = (k) => Object.prototype.hasOwnProperty.call(counts, k);
+  const keys = Array.from(new Set(Object.keys(current).concat(Object.keys(counts))));
+  return keys.map((k) => '<tr><td>' + esc(storeLabel(k)) + '</td><td>' + (current[k] || 0) + '</td><td>' +
+    (has(k) ? (counts[k] || 0) : '<span class="tiny">هذا الجدول غير موجود في النسخة</span>') + '</td></tr>').join('');
+}
+
 async function inspectBackup() {
   const pw = ($('#impw') || {}).value || '';
   const box = $('#restore-preview');
@@ -389,9 +396,7 @@ async function inspectBackup() {
   try {
     const body = await readBackup(PICKED_TEXT, pw);
     const current = countsOf(await dumpAll());
-    const rows = Object.keys(body.counts).map((k) =>
-      '<tr><td>' + esc(storeLabel(k)) + '</td><td>' + (current[k] || 0) + '</td><td>' + (body.counts[k] || 0) + '</td></tr>'
-    ).join('');
+    const rows = previewRowsHtml(current, body.counts);
 
     PENDING_RESTORE = { body: body };
     if (box) {
