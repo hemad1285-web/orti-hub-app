@@ -19,7 +19,7 @@
    Bump VERSION on every deploy so devices pick up the new files.
 */
 const PREFIX = 'orti-hub-';
-const VERSION = 'orti-hub-static-v6';
+const VERSION = 'orti-hub-static-v7';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
@@ -30,7 +30,7 @@ const ROOT_HREF = new URL('./', SCOPE_URL).href;         // ".../orti-hub-app/"
 const INDEX_HREF = new URL('index.html', SCOPE_URL).href;
 
 // Without these the app cannot run at all. "./" is the app root itself.
-const CORE = ['./', 'index.html', 'style.css', 'core.js', 'app.js'];
+const CORE = ['./', 'index.html', 'style.css', 'core2.release.js', 'mig.release.js', 'app.js'];
 // Nice to have; a failure here must not block anything.
 const OPTIONAL = ['manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 const FILES = CORE.concat(OPTIONAL);
