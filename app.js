@@ -768,3 +768,4 @@ window.addEventListener('hashchange', render);
     } catch (_) { /* offline caching unavailable; app still works online */ }
   }
 })();
+
