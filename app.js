@@ -62,6 +62,14 @@ function renderTabs() {
   ).join('');
 }
 
+function lockBannerHtml() {
+  if (!DB_LOCK) return '';
+  return '<div class="card" style="border-color:#e5484d"><h2>القاعدة مقفولة</h2>' +
+    '<p class="sub">' + esc(DB_LOCK.reason || '') + '</p>' +
+    '<p class="tiny">أي كتابة على القاعدة مرفوضة لحد ما تفتح القفل. البيانات اللي على الجهاز زي ما هي.</p>' +
+    '<button class="btn primary" data-act="rollback-snapshot">رجوع من اللقطة</button></div>';
+}
+
 async function render() {
   ROUTE = currentRoute();
   renderTabs();
@@ -72,6 +80,9 @@ async function render() {
     else if (ROUTE === 'ai') root.innerHTML = await viewAI();
     else if (ROUTE === 'backup') root.innerHTML = await viewBackup();
     else root.innerHTML = await viewSettings();
+    /* A tab that was opened before the lock must not keep drawing a healthy app over a
+       database that refuses every write: the lock travels with every screen. */
+    if (DB_LOCK) root.innerHTML = lockBannerHtml() + root.innerHTML;
     window.scrollTo(0, 0);
   } catch (e) {
     root.innerHTML = '<div class="card"><h2>حصل خطأ</h2><p class="sub">' + esc(e && e.message ? e.message : e) + '</p>' +
@@ -339,35 +350,53 @@ async function doBackup() {
   BUSY = true;
   const btn = document.querySelector('[data-act="do-backup"]');
   if (btn) { btn.disabled = true; btn.textContent = 'جارٍ التشفير…'; }
+  /* Taking a backup is the safest thing a user can do, so it works on a locked device too: the
+     whole operation - encrypt, record the bookkeeping, then download - runs in one internal
+     scope. The order matters: the bookkeeping is written first, so a file is only handed over
+     when the app has already recorded that it exists. If the bookkeeping fails, nothing is
+     downloaded and the message says why. */
+  let downloaded = false;
   try {
-    const obj = await buildBackup(pw1);
-    const name = 'orti-hub-backup-' + obj.created_at.slice(0, 10) + '.json';
-    const text = JSON.stringify(obj, null, 2);
-    const blob = new Blob([text], { type: 'application/json' });
-    const file = new File([blob], name, { type: 'application/json' });
+    await withInternalWrite('backup', async (scope) => {
+      const obj = await buildBackup(pw1);
+      const name = 'orti-hub-backup-' + obj.created_at.slice(0, 10) + '.json';
+      const text = JSON.stringify(obj, null, 2);
+      /* all five records in one transaction: either the app knows about this backup or it
+         knows nothing about it, never half of it */
+      await recordBackupMade({
+        at: obj.created_at, name: name, counts: obj.table_counts,
+        format_version: obj.format_version, schema_version: obj.schema_version, size_bytes: text.length
+      }, scope);
 
-    let shared = false;
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: 'ORTI HUB backup' }); shared = true; }
-      catch (_) { shared = false; }
-    }
-    if (!shared) {
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = name;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
-    }
-
-    await setSetting('last_backup_at', obj.created_at);
-    await dbPut('backup_meta', { k: 'last', v: { at: obj.created_at, counts: obj.table_counts, format_version: obj.format_version } });
-    await logActivity('backup_created', name);
-    await logAudit('backup', name);
-    toast('تم إنشاء النسخة المشفرة');
+      const blob = new Blob([text], { type: 'application/json' });
+      const file = new File([blob], name, { type: 'application/json' });
+      let shared = false;
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try { await navigator.share({ files: [file], title: 'ORTI HUB backup' }); shared = true; }
+        catch (_) { shared = false; }
+      }
+      if (!shared) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = name;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      }
+      downloaded = true;
+    });
+    /* The anchor click cannot be confirmed by the page, so the message does not claim the file
+       is safe: it says it was downloaded and asks him to confirm where it landed. */
+    toast('الملف اتنزّل. أكّد إنه في المكان اللي بتحفظ فيه نسخك، وياريت في مكانين.');
     await render();
   } catch (e) {
-    await logActivity('backup_failed', String(e && e.message || e).slice(0, 120));
-    toast('فشل إنشاء النسخة: ' + (e && e.message ? e.message : e));
+    const message = String((e && e.message) || e);
+    try {
+      await withInternalWrite('backup-failed', async (scope) => {
+        await logActivity('backup_failed', message.slice(0, 120), scope);
+      });
+    } catch (_) { /* the message below is what matters */ }
+    toast('فشل إنشاء النسخة: ' + message + (downloaded ? '' : ' · ما اتنزّلش أي ملف'));
+    await render();
   } finally {
     BUSY = false;
     if (btn) { btn.disabled = false; btn.textContent = 'إنشاء وتنزيل النسخة'; }
@@ -453,40 +482,26 @@ async function confirmRestore() {
   if (!PENDING_RESTORE || BUSY) return;
   BUSY = true;
   try {
-    // 1) internal safety snapshot, verified before we rely on it
-    await writeSnapshot();
-    const check = await verifySnapshot();
-    if (!check.ok) {
-      await logActivity('restore_failed', 'فحص اللقطة فشل: ' + check.reason);
-      toast('توقفت الاستعادة: ' + check.reason);
+    /* applyRestore carries the whole path: preview, safety snapshot, snapshot check, the
+       gated replace (counts and hashes), then the two log lines. */
+    const res = await applyRestore(PENDING_RESTORE.body);
+    if (!res.ok) {
+      toast('فشلت الاستعادة: ' + (res.error || res.reason || 'عدم تطابق بعد الاستعادة'));
+      await render();
       return;
     }
-
-    // 2) one atomic replace, with the stores the file does not carry kept as they are
-    const before = countsOf(await dumpAll());
-    const res = await restoreBackup(PENDING_RESTORE.body.tables);
-
-    // 3) verify what came from the file, and that the kept stores did not move
-    const after = countsOf(await dumpAll());
-    const expected = PENDING_RESTORE.body.counts;
-    const mismatched = Object.keys(expected).filter((k) => (after[k] || 0) !== (expected[k] || 0));
-    if (mismatched.length) throw new Error('عدد السجلات بعد الاستعادة لا يطابق النسخة: ' + mismatched.join(', '));
-    const moved = res.preserved.filter((k) => (after[k] || 0) !== (before[k] || 0));
-    if (moved.length) throw new Error('مخزن كان لازم يتحفظ اتغير: ' + moved.join(', '));
-
-    await logActivity('restore_done', 'استعادة نسخة من ' + PENDING_RESTORE.body.exported_at.slice(0, 10) +
-      ' · ' + res.restored.length + ' جدول من الملف' +
-      (res.preserved.length ? ' · محفوظ من الجهاز: ' + res.preserved.join(',') : ''));
-    await logAudit('restore', 'استعادة نسخة ' + PENDING_RESTORE.body.exported_at);
     PENDING_RESTORE = null;
     PICKED_TEXT = null;
     toast('تمت الاستعادة: ' + res.restored.length + ' جدول من الملف' +
+      ((res.changed && res.changed.length) ? '، و' + res.changed.length + ' جدول محتواه اتغير' : '') +
       (res.preserved.length ? '، و' + res.preserved.length + ' جدول اتحفظ من الجهاز' : '') +
-      '. الأعداد مطابقة.');
+      (res.drops.length ? '، وفي ' + res.drops.length + ' جدول سجلات على الجهاز أكتر من النسخة' : '') +
+      '. الأعداد والبصمات مطابقة.');
     await render();
   } catch (e) {
-    await logActivity('restore_failed', String(e && e.message || e).slice(0, 120));
-    toast('فشلت الاستعادة: ' + (e && e.message ? e.message : e));
+    /* applyRestore logs its own failures inside its scope. This path only has to speak to the
+       user, and it must not throw on the way to doing it. */
+    try { toast('فشلت الاستعادة: ' + (e && e.message ? e.message : e)); } catch (_) {}
   } finally {
     BUSY = false;
   }
@@ -498,18 +513,22 @@ async function rollbackSnapshot() {
   if (!check.ok) return toast(check.reason);
   const s = check.snapshot;
   const ok = confirm('هترجع البيانات إلى لقطة ' + fmtDate(s.created_at) +
-    ' (' + s.counts.tasks + ' مهمة، ' + s.counts.notes + ' ملاحظة).\n\nالبيانات الحالية هتتستبدل. تكمل؟');
+    ' (' + s.counts.tasks + ' مهمة، ' + s.counts.notes + ' ملاحظة).\n\n' +
+    'البيانات الحالية هتتستبدل، ومخزن المشاريع هيفضل زي ما هو. تكمل؟');
   if (!ok) return;
 
   BUSY = true;
   try {
-    await replaceAll(s.tables);
-    const after = countsOf(await dumpAll());
-    const bad = Object.keys(s.counts).filter((k) => (after[k] || 0) !== (s.counts[k] || 0));
-    if (bad.length) throw new Error('الرجوع لم يكتمل: ' + bad.join(', '));
-    await logActivity('snapshot_rollback', 'رجوع إلى لقطة ' + s.created_at.slice(0, 10));
+    const res = await rollbackFromSnapshot();
+    if (!res.ok) {
+      toast('فشل الرجوع: ' + (res.reason || res.error || 'عدم تطابق') + '. القاعدة هتفضل مقفولة.');
+      return;
+    }
+    await logActivity('snapshot_rollback', 'رجوع إلى لقطة ' + String(s.created_at).slice(0, 10));
     await logAudit('snapshot_rollback', s.created_at);
-    toast('تم الرجوع إلى لقطة الأمان');
+    const db = await openDB();
+    toast('تم الرجوع إلى لقطة الأمان. قاعدة البيانات فضلت إصدار ' + db.version +
+      '، والمشاريع اتحفظت (' + ((await dbAll('projects')).length) + ').');
     await render();
   } catch (e) {
     toast('فشل الرجوع: ' + (e && e.message ? e.message : e));
@@ -527,6 +546,10 @@ async function viewSettings() {
   const storage = await storageInfo();
 
   let html = header('الإعدادات');
+  if (typeof needsPostUpgradeBackup === 'function' && await needsPostUpgradeBackup()) {
+    html += '<div class="note bad" style="margin-bottom:12px">الترقية تمت. محتاج نسخة مشفرة جديدة بمخطط 2، ' +
+      'عشان النسخة القديمة تفضل مرجع الرجوع الوحيد.</div>';
+  }
 
   html += '<div class="sect-head"><h2>تذكير النسخ الاحتياطي</h2></div>';
   html += '<div class="card">' +
@@ -613,14 +636,37 @@ async function pruneNow() {
 async function wipeAll() {
   if (!confirm('ده هيمسح كل بيانات ORTI HUB من المتصفح. بيانات التطبيقات الأربعة مش هتتأثر.\n\nتكمل؟')) return;
   if (!confirm('تأكيد أخير: مفيش رجوع بعد المسح إلا من نسخة مشفرة. نكمل؟')) return;
-  await replaceAll({});
-  await setSetting('seeded', true);
-  await setSetting('reminder_enabled', true);
-  await setSetting('reminder_days', 7);
-  await setSetting('app_status', {});
-  await logActivity('data_cleared', 'مسح كل البيانات محليًا');
-  toast('تم مسح البيانات');
-  await render();
+  /* The wipe is the last way out from inside the app, including on a locked device: it runs
+     in one internal scope, it clears the lock with the data, and any failure is said out loud
+     instead of leaving an unhandled rejection and a button that does nothing. */
+  try {
+    await withInternalWrite('wipe', async (scope) => {
+      await replaceAllRaw({}, { scope: scope });
+      await setSetting('seeded', true, scope);
+      await setSetting('reminder_enabled', true, scope);
+      await setSetting('reminder_days', 7, scope);
+      await setSetting('app_status', {}, scope);
+      await logActivity('data_cleared', 'مسح كل البيانات محليًا', scope);
+      await snapClearAll(scope);
+      const meta = (await metaGet()) || { id: SNAP_META_ID };
+      meta.kind = 'fresh';
+      meta.state = STATE_FRESH;
+      meta.reason = null;
+      meta.locked_at = null;
+      meta.data_id = null;
+      meta.integrity = null;
+      meta.hashes = null;
+      meta.backup_owed = false;
+      await metaPut(meta);
+    });
+    unlockDB();
+    VERIFY_PENDING = false;
+    toast('تم مسح البيانات');
+    await render();
+  } catch (e) {
+    toast('المسح ما اتمش: ' + String((e && e.message) || e));
+    await render();
+  }
 }
 
 /* ---------- global events ---------- */
@@ -637,6 +683,7 @@ document.addEventListener('click', async (ev) => {
   if (act === 'pick-file') { pickFile(); return; }
   if (act === 'inspect-backup') { await inspectBackup(); return; }
   if (act === 'confirm-restore') { await confirmRestore(); return; }
+  if (act === 'open-restore') { location.hash = '#/backup'; await render(); return; }
   if (act === 'rollback-snapshot') { await rollbackSnapshot(); return; }
   if (act === 'save-reminder') { await saveReminder(); return; }
   if (act === 'export-activity') { await exportActivity(); return; }
@@ -656,6 +703,32 @@ window.addEventListener('hashchange', render);
 /* ---------- boot ---------- */
 (async function boot() {
   try {
+    /* Verification first: no screen writes before the migration is proven, and a locked
+       database shows the way back instead of the normal screens. */
+    const mig = (typeof migrationBoot === 'function') ? await migrationBoot() : null;
+    if (mig && mig.mode === 'locked') {
+      appEl().innerHTML = '<div class="card"><h2>القاعدة مقفولة</h2>' +
+        '<p class="sub">التحقق من الترقية لم يكتمل: ' + esc(mig.locked || '') + '</p>' +
+        '<p class="tiny">البيانات اللي على الجهاز زي ما هي لحد ما تختار. ارجع من اللقطة اللي اتاخدت ' +
+        'قبل الترقية، أو استعد نسختك المشفرة.</p>' +
+        '<button class="btn primary" data-act="rollback-snapshot">رجوع من اللقطة</button>' +
+        '<button class="btn" data-act="open-restore">استعادة نسخة مشفرة</button>' +
+        '<button class="btn" data-act="reload-app">تحديث الصفحة</button></div>';
+      return;
+    }
+    if (mig && mig.mode === 'upgrade_aborted') {
+      appEl().innerHTML = '<div class="card"><h2>الترقية اتوقفت</h2>' +
+        '<p class="sub">' + esc(mig.message || 'الترقية اتوقفت، وبياناتك زي ما هي') + '</p>' +
+        '<p class="tiny">مفيش أي سجل اتغير. إعادة المحاولة بتعيد الترقية من أولها، ولو اتكررت استخدم نسختك المشفرة.</p>' +
+        '<button class="btn primary" data-act="reload-app">إعادة المحاولة</button></div>';
+      return;
+    }
+    if (mig && mig.mode === 'too_new') {
+      appEl().innerHTML = '<div class="card"><h2>التطبيق محتاج تحديث</h2>' +
+        '<p class="sub">' + esc(mig.message || 'قاعدة البيانات على هذا الجهاز أحدث من هذه النسخة من التطبيق.') + '</p>' +
+        '<button class="btn primary" data-act="reload-app">إعادة تحميل</button></div>';
+      return;
+    }
     await initData();
   } catch (e) {
     const versionClash = e && (e.name === 'HubVersionError' || e.code === 'DB_VERSION_TOO_NEW' || e.name === 'VersionError');
@@ -695,3 +768,4 @@ window.addEventListener('hashchange', render);
     } catch (_) { /* offline caching unavailable; app still works online */ }
   }
 })();
+
