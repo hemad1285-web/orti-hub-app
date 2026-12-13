@@ -29,6 +29,24 @@ function toast(msg) {
   toastTimer = setTimeout(() => t.classList.remove('on'), 2600);
 }
 
+/* ---------- update bar ---------- */
+/* A new worker took over while this page was open. The page keeps running the code it
+   loaded with, so the reload is offered and never forced. */
+function showUpdateBar() {
+  if (document.getElementById('update-bar')) return;
+  const bar = document.createElement('div');
+  bar.id = 'update-bar';
+  bar.className = 'update-bar';
+  bar.setAttribute('role', 'status');
+  bar.innerHTML = '<span>نسخة جديدة من التطبيق جاهزة.</span>' +
+    '<button class="btn primary sm" data-act="update-now">تحديث</button>';
+  /* Inside the page container, at its top: fixed on a phone (the rule puts it above the
+     tabs), and on a wide screen the sticky rule can only pin it if it is in the flow of
+     the page rather than appended after it. */
+  const host = document.getElementById('app') || document.body;
+  host.insertBefore(bar, host.firstChild);
+}
+
 /* ---------- navigation ---------- */
 function currentRoute() {
   const h = (location.hash || '').replace(/^#\/?/, '');
@@ -397,13 +415,23 @@ async function inspectBackup() {
     const body = await readBackup(PICKED_TEXT, pw);
     const current = countsOf(await dumpAll());
     const rows = previewRowsHtml(current, body.counts);
+    // Stores this device has and the file does not carry: a restore keeps them as they are.
+    const kept = Object.keys(current).filter((k) => !Object.prototype.hasOwnProperty.call(body.counts, k));
 
     PENDING_RESTORE = { body: body };
     if (box) {
+      const keptNote = kept.length
+        ? '<div class="note" style="margin-top:10px">مخازن موجودة على الجهاز ومش في النسخة، وهتتحفظ زي ما هي: ' +
+          esc(kept.map(storeLabel).join('، ')) + '</div>'
+        : '';
+      const warn = kept.length
+        ? 'الاستعادة هتستبدل جداول النسخة بس، والمخازن المذكورة فوق هتسيب زي ما هي. قبل البدء هتتعمل لقطة أمان داخلية تلقائيًا.'
+        : 'الاستعادة هتستبدل كل البيانات الحالية بمحتوى النسخة. قبل البدء هتتعمل لقطة أمان داخلية تلقائيًا.';
       box.innerHTML = '<div class="note" style="margin-top:12px"><b>الملف سليم وتم فك تشفيره.</b><br>' +
         'تاريخ النسخة: ' + esc(fmtDate(body.exported_at)) + ' · إصدار التطبيق: ' + esc(body.app_version) + '</div>' +
         '<table style="margin-top:10px"><thead><tr><th>الجدول</th><th>الحالي</th><th>في النسخة</th></tr></thead><tbody>' + rows + '</tbody></table>' +
-        '<div class="note bad" style="margin-top:10px">الاستعادة هتستبدل كل البيانات الحالية بمحتوى النسخة. قبل البدء هتتعمل لقطة أمان داخلية تلقائيًا.</div>' +
+        keptNote +
+        '<div class="note bad" style="margin-top:10px">' + warn + '</div>' +
         '<button class="btn primary" style="margin-top:10px" data-act="confirm-restore">تأكيد الاستعادة</button>';
     }
   } catch (e) {
@@ -434,20 +462,27 @@ async function confirmRestore() {
       return;
     }
 
-    // 2) atomic replace
-    await replaceAll(PENDING_RESTORE.body.tables);
+    // 2) one atomic replace, with the stores the file does not carry kept as they are
+    const before = countsOf(await dumpAll());
+    const res = await restoreBackup(PENDING_RESTORE.body.tables);
 
-    // 3) verify counts actually landed
+    // 3) verify what came from the file, and that the kept stores did not move
     const after = countsOf(await dumpAll());
     const expected = PENDING_RESTORE.body.counts;
     const mismatched = Object.keys(expected).filter((k) => (after[k] || 0) !== (expected[k] || 0));
     if (mismatched.length) throw new Error('عدد السجلات بعد الاستعادة لا يطابق النسخة: ' + mismatched.join(', '));
+    const moved = res.preserved.filter((k) => (after[k] || 0) !== (before[k] || 0));
+    if (moved.length) throw new Error('مخزن كان لازم يتحفظ اتغير: ' + moved.join(', '));
 
-    await logActivity('restore_done', 'استعادة نسخة من ' + PENDING_RESTORE.body.exported_at.slice(0, 10));
+    await logActivity('restore_done', 'استعادة نسخة من ' + PENDING_RESTORE.body.exported_at.slice(0, 10) +
+      ' · ' + res.restored.length + ' جدول من الملف' +
+      (res.preserved.length ? ' · محفوظ من الجهاز: ' + res.preserved.join(',') : ''));
     await logAudit('restore', 'استعادة نسخة ' + PENDING_RESTORE.body.exported_at);
     PENDING_RESTORE = null;
     PICKED_TEXT = null;
-    toast('تمت الاستعادة والتحقق من عدد السجلات');
+    toast('تمت الاستعادة: ' + res.restored.length + ' جدول من الملف' +
+      (res.preserved.length ? '، و' + res.preserved.length + ' جدول اتحفظ من الجهاز' : '') +
+      '. الأعداد مطابقة.');
     await render();
   } catch (e) {
     await logActivity('restore_failed', String(e && e.message || e).slice(0, 120));
@@ -596,6 +631,7 @@ document.addEventListener('click', async (ev) => {
   const id = el.getAttribute('data-id');
 
   if (act === 'reload') { await render(); return; }
+  if (act === 'reload-app' || act === 'update-now') { location.reload(); return; }
   if (act === 'check-app') { await checkApp(id); return; }
   if (act === 'do-backup') { await doBackup(); return; }
   if (act === 'pick-file') { pickFile(); return; }
@@ -622,6 +658,15 @@ window.addEventListener('hashchange', render);
   try {
     await initData();
   } catch (e) {
+    const versionClash = e && (e.name === 'HubVersionError' || e.code === 'DB_VERSION_TOO_NEW' || e.name === 'VersionError');
+    if (versionClash) {
+      // The device database is newer than this build. Do not touch it: offer the reload.
+      appEl().innerHTML = '<div class="card"><h2>التطبيق محتاج تحديث</h2>' +
+        '<p class="sub">قاعدة البيانات على هذا الجهاز أحدث من هذه النسخة من التطبيق، فمش هتفتح عليها عشان مايحصلش أي فقد للبيانات.</p>' +
+        '<p class="tiny">اقفل تابات ORTI HUB المفتوحة، وبعدين اضغط إعادة تحميل لتحميل أحدث نسخة.</p>' +
+        '<button class="btn primary" data-act="reload-app">إعادة تحميل</button></div>';
+      return;
+    }
     appEl().innerHTML = '<div class="card"><h2>تعذر تهيئة التخزين المحلي</h2>' +
       '<p class="sub">' + esc(e && e.message ? e.message : e) + '</p>' +
       '<p class="tiny">لو بتستخدم سفاري في وضع التصفح الخاص، اقفل الوضع ده وحاول تاني.</p></div>';
@@ -631,6 +676,9 @@ window.addEventListener('hashchange', render);
 
   if ('serviceWorker' in navigator) {
     try {
+      // If this page was already controlled, a controllerchange means a new worker took
+      // over under an open page: offer the reload, never force it.
+      const hadController = !!navigator.serviceWorker.controller;
       const reg = await navigator.serviceWorker.register('sw.js', { scope: './' });
       // Ask the worker to top up any missing offline files while we are online.
       const warm = () => {
@@ -640,7 +688,10 @@ window.addEventListener('hashchange', render);
         } catch (_) {}
       };
       warm();
-      navigator.serviceWorker.addEventListener('controllerchange', warm);
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        warm();
+        if (hadController) showUpdateBar();
+      });
     } catch (_) { /* offline caching unavailable; app still works online */ }
   }
 })();

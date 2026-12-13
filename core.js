@@ -9,6 +9,11 @@ const SCHEMA_VERSION = 1;
 const DB_NAME = 'orti-hub-db';
 const DB_VERSION = 1;
 
+/* Backup schema versions this build can restore. A file whose schema is not in this list
+   is refused with a message naming the file's version and the accepted ones. Release B
+   adds 2 here when the schema moves. */
+const SUPPORTED_SCHEMA_VERSIONS = [1];
+
 const STORES = [
   'settings', 'ai_tools', 'tasks', 'results', 'notes',
   'activity_log', 'audit_log', 'integration_log', 'backup_meta',
@@ -127,10 +132,22 @@ function bufFromB64(str) {
 
 let _db = null;
 
-function openDB() {
-  if (_db) return Promise.resolve(_db);
+/* The device database is newer than this build. Typed, so the app can show its own
+   message and a reload button instead of the generic error card. */
+function dbVersionTooNew(deviceVersion) {
+  const e = new Error('قاعدة البيانات على هذا الجهاز أحدث من هذه النسخة من التطبيق');
+  e.name = 'HubVersionError';
+  e.code = 'DB_VERSION_TOO_NEW';
+  e.deviceVersion = deviceVersion;
+  e.buildVersion = DB_VERSION;
+  return e;
+}
+
+/* One raw open. Without a version it opens whatever the device already has, and creates
+   the database at version 1 the first time; with a version it runs the upgrade. */
+function openRaw(version) {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    const req = version === undefined ? indexedDB.open(DB_NAME) : indexedDB.open(DB_NAME, version);
     req.onupgradeneeded = () => {
       const db = req.result;
       STORES.forEach((name) => {
@@ -139,10 +156,35 @@ function openDB() {
         else db.createObjectStore(name, { keyPath: 'id' });
       });
     };
-    req.onsuccess = () => { _db = req.result; resolve(_db); };
+    req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('تعذر فتح قاعدة البيانات'));
     req.onblocked = () => reject(new Error('قاعدة البيانات مقفولة في تبويب آخر'));
   });
+}
+
+/* Opens without a version first, so the device decides: it upgrades only when the device
+   is older than this build, refuses when the device is newer, and lets go of the
+   connection when a newer build asks for an upgrade. */
+async function openDB() {
+  if (_db) return _db;
+  let db = await openRaw();
+  const deviceVersion = db.version;
+  if (deviceVersion > DB_VERSION) {
+    try { db.close(); } catch (_) {}
+    throw dbVersionTooNew(deviceVersion);
+  }
+  if (deviceVersion < DB_VERSION) {
+    try { db.close(); } catch (_) {}
+    db = await openRaw(DB_VERSION);
+  }
+  // A newer build is asking to upgrade: release the connection so it is not blocked.
+  db.onversionchange = () => {
+    try { db.close(); } catch (_) {}
+    if (_db === db) _db = null;
+  };
+  db.onclose = () => { if (_db === db) _db = null; };
+  _db = db;
+  return db;
 }
 
 function reqP(req) {
@@ -218,6 +260,33 @@ async function replaceAll(tables) {
       reject(e);
     }
   });
+}
+
+/* Stores this device has but the file does not carry are kept as they are. Returns the
+   tables to write and the names of the stores that were preserved. */
+async function mergePreserved(tables) {
+  const current = await dumpAll();
+  const merged = {};
+  const preserved = [];
+  STORES.forEach((name) => {
+    if (name === SNAPSHOT_STORE) return;
+    if (Object.prototype.hasOwnProperty.call(tables, name)) {
+      merged[name] = tables[name] || [];
+    } else {
+      merged[name] = current[name] || [];
+      preserved.push(name);
+    }
+  });
+  return { tables: merged, preserved: preserved };
+}
+
+/* Restore through one atomic replaceAll, after merging in the stores the file does not
+   carry. Returns what came from the file and what stayed on the device. */
+async function restoreBackup(tables) {
+  const merged = await mergePreserved(tables);
+  await replaceAll(merged.tables);
+  const restored = Object.keys(merged.tables).filter((k) => merged.preserved.indexOf(k) === -1);
+  return { restored: restored, preserved: merged.preserved };
 }
 
 /* ---------- settings ---------- */
@@ -385,9 +454,12 @@ async function readBackup(text, password) {
   }));
   if (!expected || expected !== actual) throw new Error('فحص سلامة المحتوى فشل: الملف تالف أو ناقص');
   if (!body.tables || typeof body.tables !== 'object') throw new Error('النسخة لا تحتوي جداول بيانات');
-  if (Number(body.schema_version) !== SCHEMA_VERSION) {
-    throw new Error('إصدار مخطط البيانات غير متوافق: ' + body.schema_version + ' والمتوقع ' + SCHEMA_VERSION);
+  const fileSchema = Number(body.schema_version);
+  if (SUPPORTED_SCHEMA_VERSIONS.indexOf(fileSchema) === -1) {
+    throw new Error('إصدار مخطط البيانات في الملف غير مدعوم: ' + body.schema_version +
+      ' والمقبول في هذه النسخة: ' + SUPPORTED_SCHEMA_VERSIONS.join('، '));
   }
+  body.schema_version = fileSchema;
   return body;
 }
 
